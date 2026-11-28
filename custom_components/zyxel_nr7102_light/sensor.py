@@ -26,7 +26,14 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
 )
-from .const import DOMAIN, CONF_HOST, CONF_USERNAME, CONF_PASSWORD
+from .const import (
+    DOMAIN,
+    CONF_HOST,
+    CONF_USERNAME,
+    CONF_PASSWORD,
+    CONF_SCAN_INTERVAL,
+    DEFAULT_SCAN_INTERVAL,
+)
 
 _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=60)
@@ -161,6 +168,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     host = entry.data[CONF_HOST].rstrip("/")
     username = entry.data[CONF_USERNAME]
     password = entry.data[CONF_PASSWORD]
+    scan_interval = entry.options.get(
+        CONF_SCAN_INTERVAL,
+        entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+    )
 
     async def async_update_data():
         try:
@@ -174,7 +185,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         _LOGGER,
         name=DOMAIN,
         update_method=async_update_data,
-        update_interval=SCAN_INTERVAL,
+        update_interval=timedelta(seconds=scan_interval),
     )
     await coordinator.async_refresh()
 
