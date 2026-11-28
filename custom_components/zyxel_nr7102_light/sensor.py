@@ -6,25 +6,37 @@ import http.cookiejar
 from datetime import timedelta
 import logging
 
-from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
-from homeassistant.const import UnitOfTemperature, SIGNAL_STRENGTH_DECIBELS, SIGNAL_STRENGTH_DECIBELS_MILLIWATT
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, CoordinatorEntity
+from homeassistant.components.sensor import (
+    SensorEntity,
+    SensorDeviceClass,
+    SensorStateClass,
+)
+from homeassistant.const import (
+    UnitOfTemperature,
+    SIGNAL_STRENGTH_DECIBELS,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+)
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    CoordinatorEntity,
+)
 from .const import DOMAIN, CONF_HOST, CONF_USERNAME, CONF_PASSWORD
 
 _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=60)
 
+# (JSON_kulcs, Megjelenített_név, Mértékegység, DeviceClass, StateClass, Ikon)
 SENSORS = [
-    ("ca_combination", "CA Combination", None, None, None, "mdi:vector-combine"),
-    ("rssi", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
-    ("sinr", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
-    ("cqi", "Channel Quality Indicator", None, None, SensorStateClass.MEASUREMENT, "mdi:signal-cellular-3"),
-    ("site_id", "Site ID", None, None, None, "mdi:transmission-tower"),
-    ("cell_id", "Cell ID", None, None, None, "mdi:access-point"),
-    ("tac", "TAC", None, None, None, "mdi:map-marker-radius"),
-    ("cpu_temp", "CPU Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
-    ("ambient_temp", "Ambient Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
-    ("sdx_temp", "SDX Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
+    ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g"),
+    ("X_ZYXEL_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine"),
+    ("RSSI", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
+    ("X_ZYXEL_SINR", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
+    ("X_ZYXEL_SiteID", "Site ID", None, None, None, "mdi:transmission-tower"),
+    ("X_ZYXEL_CellID", "Cell ID", None, None, None, "mdi:access-point"),
+    ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius"),
+    ("X_ZYXEL_TEMPERATURE_CPU0", "CPU Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
+    ("X_ZYXEL_TEMPERATURE_SDX", "SDX Modem Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
+    ("X_ZYXEL_TEMPERATURE_AMBIENT", "Ambient Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
 ]
 
 def fetch_zyxel_data(host, username, password):
@@ -41,17 +53,10 @@ def fetch_zyxel_data(host, username, password):
         headers = {"Content-Type": "application/json"} if data else {}
         encoded = json.dumps(data).encode("utf-8") if data else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
-        with opener.open(r, timeout=5) as resp:
+        with opener.open(r, timeout=8) as resp:
             return resp.status, resp.read().decode("utf-8")
 
-    def get_obj(oid):
-        try:
-            _, raw = req(f"{host}/cgi-bin/DAL?oid={oid}")
-            obj = json.loads(raw).get("Object", {})
-            return obj[0] if isinstance(obj, list) and obj else (obj if isinstance(obj, dict) else {})
-        except Exception:
-            return {}
-
+    # 1. Bejelentkezés
     encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
     req(f"{host}/UserLogin", {
         "Input_Account": username,
@@ -60,23 +65,27 @@ def fetch_zyxel_data(host, username, password):
         "authMethod": "Local"
     })
 
-    cell = get_obj("cellwan_status")
-    sys_stat = get_obj("system_status")
-    therm = get_obj("thermal_status")
+    # 2. Egyetlen status végpont lekérése
+    _, raw = req(f"{host}/cgi-bin/DAL?oid=status")
+    parsed = json.loads(raw)
 
-    data = {
-        "ca_combination": cell.get("INTF_CA_COMBINATION") or cell.get("SCC_Info"),
-        "rssi": cell.get("RSSI") or cell.get("NR_RSSI") or cell.get("LTE_RSSI"),
-        "sinr": cell.get("SINR") or cell.get("NR_SINR") or cell.get("LTE_SINR"),
-        "cqi": cell.get("CQI") or cell.get("NR_CQI") or cell.get("LTE_CQI"),
-        "site_id": cell.get("X_ZYXEL_SiteID") or cell.get("SiteID"),
-        "cell_id": cell.get("X_ZYXEL_CellID") or cell.get("CellID"),
-        "tac": cell.get("X_ZYXEL_TAC") or cell.get("TAC"),
-        "cpu_temp": sys_stat.get("CPUTemperature") or therm.get("cpu_temperature") or sys_stat.get("Temperature"),
-        "ambient_temp": sys_stat.get("AmbientTemperature") or therm.get("ambient_temperature") or sys_stat.get("BoardTemperature"),
-        "sdx_temp": cell.get("Temperature") or therm.get("sdx_temperature") or sys_stat.get("ModemTemperature"),
-    }
+    # Object és CellIntfInfo kibontása (lista és dict formátumot is kezel)
+    obj = parsed.get("Object", [])
+    if isinstance(obj, list) and len(obj) > 0:
+        obj = obj[0]
+    elif not isinstance(obj, dict):
+        obj = {}
 
+    cell_info = obj.get("CellIntfInfo", {})
+    if isinstance(cell_info, list) and len(cell_info) > 0:
+        cell_info = cell_info[0]
+    elif not isinstance(cell_info, dict):
+        cell_info = {}
+
+    # 3. Csak a kért 10 kulcs kinyerése
+    data = {key: cell_info.get(key) for key, *_ in SENSORS}
+
+    # 4. Tiszta kijelentkezés
     try:
         req(f"{host}/cgi-bin/UserLogout", {})
     except Exception:
@@ -120,4 +129,8 @@ class ZyxelLightSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        return self.coordinator.data.get(self._key) if self.coordinator.data else None
+        if not self.coordinator.data:
+            return None
+        val = self.coordinator.data.get(self._key)
+        # Üres string esetén None-t adunk vissza, hogy ne okozzon hibát a numerikus szenzoroknál
+        return None if val == "" else val
