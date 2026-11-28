@@ -1,9 +1,14 @@
 import base64
 import json
+import os
 import ssl
 import urllib.request
 from datetime import timedelta
 import logging
+
+from cryptography.hazmat.primitives import serialization, padding as sym_padding
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from homeassistant.components.sensor import (
     SensorEntity,
@@ -39,6 +44,20 @@ SENSORS = [
     ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius", EntityCategory.DIAGNOSTIC),
 ]
 
+def aes_encrypt(plaintext_bytes, key, iv):
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plaintext_bytes) + padder.finalize()
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+    return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode("utf-8")
+
+def aes_decrypt(ciphertext_b64, key, iv):
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(base64.b64decode(ciphertext_b64)) + decryptor.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    return (unpadder.update(padded) + unpadder.finalize()).decode("utf-8")
+
 def fetch_zyxel_data(host, username, password):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
@@ -54,43 +73,82 @@ def fetch_zyxel_data(host, username, password):
         encoded = json.dumps(data).encode("utf-8") if data is not None else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
         with opener.open(r, timeout=8) as resp:
-            # Összes Set-Cookie fejléc kinyerése (pl. Session=xyz)
             raw_cookies = resp.headers.get_all("Set-Cookie") or []
-            extracted_cookie = "; ".join(c.split(";") for c in raw_cookies)
+            extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
             return resp.status, resp.read().decode("utf-8"), extracted_cookie
 
-    # 1. Bejelentkezés és a kapott Cookie + sessionkey elmentése
+    # 1. RSA publikus kulcs lekérése
+    rsa_pem = None
+    try:
+        _, rsa_raw, _ = req(f"{host}/getRSAPublickKey")
+        rsa_json = json.loads(rsa_raw)
+        pub_key_str = rsa_json.get("RSAPublicKey", "")
+        if pub_key_str and pub_key_str != "None":
+            rsa_pem = pub_key_str.encode("utf-8")
+    except Exception:
+        pass
+
     encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
-    _, login_raw, session_cookie = req(f"{host}/UserLogin", {
+    login_obj = {
         "Input_Account": username,
         "Input_Passwd": encoded_pw,
         "RememberPassword": 0,
         "authMethod": "Local"
-    })
+    }
 
+    # 2. Bejelentkezés (AES+RSA titkosítással, ha van kulcs)
+    aes_key = os.urandom(32)
+    aes_iv = os.urandom(16)
+
+    if rsa_pem:
+        public_key = serialization.load_pem_public_key(rsa_pem)
+        encrypted_content = aes_encrypt(json.dumps(login_obj).encode("utf-8"), aes_key, aes_iv)
+        encrypted_key = base64.b64encode(
+            public_key.encrypt(base64.b64encode(aes_key), asym_padding.PKCS1v15())
+        ).decode("utf-8")
+        payload = {
+            "content": encrypted_content,
+            "key": encrypted_key,
+            "iv": base64.b64encode(aes_iv).decode("utf-8")
+        }
+    else:
+        payload = login_obj
+
+    _, login_raw, session_cookie = req(f"{host}/UserLogin", payload)
     login_json = json.loads(login_raw)
+
+    # Ha a válasz is titkosítva jött vissza, visszafejtjük
+    if "content" in login_json and rsa_pem:
+        resp_iv = base64.b64decode(login_json["iv"]) if "iv" in login_json else aes_iv
+        decrypted_login = aes_decrypt(login_json["content"], aes_key, resp_iv)
+        login_json = json.loads(decrypted_login)
+
     skey = login_json.get("sessionkey")
     skey_param = f"&sessionkey={skey}" if skey else ""
 
-    # 2. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
+    # 3. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
     _, raw, _ = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
     parsed = json.loads(raw)
 
+    if "content" in parsed and rsa_pem:
+        resp_iv = base64.b64decode(parsed["iv"]) if "iv" in parsed else aes_iv
+        parsed = json.loads(aes_decrypt(parsed["content"], aes_key, resp_iv))
+
     obj = parsed.get("Object", {})
     if isinstance(obj, list):
-        obj = obj if len(obj) > 0 and isinstance(obj, dict) else {}
+        obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
     elif not isinstance(obj, dict):
         obj = {}
 
     cell_info = obj.get("CellIntfInfo", {})
     if isinstance(cell_info, list):
-        cell_info = cell_info if len(cell_info) > 0 and isinstance(cell_info, dict) else {}
+        cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
     elif not isinstance(cell_info, dict):
         cell_info = {}
 
     data = {key: cell_info.get(key) for key, *_ in SENSORS}
 
-    # 3. Kijelentkezés ugyanazzal a Cookie-val
+    # 4. Tiszta kijelentkezés
     try:
         logout_url = f"{host}/cgi-bin/UserLogout?sessionkey={skey}" if skey else f"{host}/cgi-bin/UserLogout"
         req(logout_url, {}, cookie=session_cookie)
