@@ -99,7 +99,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         try:
             return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
         except Exception as err:
-            raise UpdateFailed(f"Hiba a Zyxel lekérdezésekor: {err}") from err
+            _LOGGER.warning("Zyxel lekérdezési hiba: %s", err)
+            return {}
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -108,7 +109,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         update_method=async_update_data,
         update_interval=SCAN_INTERVAL,
     )
-    await coordinator.async_config_entry_first_refresh()
+    await coordinator.async_refresh()
 
     entities = [
         ZyxelLightSensor(coordinator, entry, host, key, name, unit, dev_class, state_class, icon, category)
