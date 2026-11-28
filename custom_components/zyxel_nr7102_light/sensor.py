@@ -21,7 +21,6 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
-    UpdateFailed,
 )
 from .const import DOMAIN, CONF_HOST, CONF_USERNAME, CONF_PASSWORD
 
@@ -58,6 +57,7 @@ def fetch_zyxel_data(host, username, password):
         with opener.open(r, timeout=8) as resp:
             return resp.status, resp.read().decode("utf-8")
 
+    # 1. Bejelentkezés
     encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
     req(f"{host}/UserLogin", {
         "Input_Account": username,
@@ -66,23 +66,27 @@ def fetch_zyxel_data(host, username, password):
         "authMethod": "Local"
     })
 
+    # 2. Státusz lekérése
     _, raw = req(f"{host}/cgi-bin/DAL?oid=status")
     parsed = json.loads(raw)
 
-    obj = parsed.get("Object", [])
-    if isinstance(obj, list) and len(obj) > 0:
-        obj = obj
+    # Lista vagy szótár kibontása [0] indexeléssel
+    obj = parsed.get("Object", {})
+    if isinstance(obj, list):
+        obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
     elif not isinstance(obj, dict):
         obj = {}
 
     cell_info = obj.get("CellIntfInfo", {})
-    if isinstance(cell_info, list) and len(cell_info) > 0:
-        cell_info = cell_info
+    if isinstance(cell_info, list):
+        cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
     elif not isinstance(cell_info, dict):
         cell_info = {}
 
+    # 3. Csak a kért 10 kulcs kinyerése
     data = {key: cell_info.get(key) for key, *_ in SENSORS}
 
+    # 4. Kijelentkezés
     try:
         req(f"{host}/cgi-bin/UserLogout", {})
     except Exception:
