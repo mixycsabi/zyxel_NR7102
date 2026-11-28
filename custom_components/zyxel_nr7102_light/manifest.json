@@ -1,0 +1,9 @@
+{
+  "domain": "zyxel_nr7102_light",
+  "name": "Zyxel NR7102 Light",
+  "codeowners": ["@mixycsabi"],
+  "config_flow": true,
+  "documentation": "https://github.com/mixycsabi/zyxel_NR7102",
+  "iot_class": "local_polling",
+  "version": "1.0.0"
+}
