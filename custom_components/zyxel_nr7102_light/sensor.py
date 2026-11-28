@@ -17,17 +17,17 @@ from homeassistant.const import (
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     EntityCategory,
 )
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
+    UpdateFailed,
 )
 from .const import DOMAIN, CONF_HOST, CONF_USERNAME, CONF_PASSWORD
 
 _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=60)
 
-# (JSON_kulcs, Név, Mértékegység, DeviceClass, StateClass, Ikon, Kategória)
 SENSORS = [
     ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g", None),
     ("X_ZYXEL_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine", None),
@@ -96,7 +96,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     password = entry.data[CONF_PASSWORD]
 
     async def async_update_data():
-        return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
+        try:
+            return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
+        except Exception as err:
+            raise UpdateFailed(f"Hiba a Zyxel lekérdezésekor: {err}") from err
 
     coordinator = DataUpdateCoordinator(
         hass,
