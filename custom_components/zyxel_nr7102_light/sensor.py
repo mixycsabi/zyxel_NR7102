@@ -2,7 +2,6 @@ import base64
 import json
 import ssl
 import urllib.request
-import http.cookiejar
 from datetime import timedelta
 import logging
 
@@ -44,51 +43,57 @@ def fetch_zyxel_data(host, username, password):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(cj),
-        urllib.request.HTTPSHandler(context=ctx)
-    )
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
 
-    def req(url, data=None):
-        headers = {"Content-Type": "application/json"} if data else {}
-        encoded = json.dumps(data).encode("utf-8") if data else None
+    def req(url, data=None, cookie=None):
+        headers = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if cookie:
+            headers["Cookie"] = cookie
+        encoded = json.dumps(data).encode("utf-8") if data is not None else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
         with opener.open(r, timeout=8) as resp:
-            return resp.status, resp.read().decode("utf-8")
+            # Összes Set-Cookie fejléc kinyerése (pl. Session=xyz)
+            raw_cookies = resp.headers.get_all("Set-Cookie") or []
+            extracted_cookie = "; ".join(c.split(";") for c in raw_cookies)
+            return resp.status, resp.read().decode("utf-8"), extracted_cookie
 
-    # 1. Bejelentkezés
+    # 1. Bejelentkezés és a kapott Cookie + sessionkey elmentése
     encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
-    req(f"{host}/UserLogin", {
+    _, login_raw, session_cookie = req(f"{host}/UserLogin", {
         "Input_Account": username,
         "Input_Passwd": encoded_pw,
         "RememberPassword": 0,
         "authMethod": "Local"
     })
 
-    # 2. Státusz lekérése
-    _, raw = req(f"{host}/cgi-bin/DAL?oid=status")
+    login_json = json.loads(login_raw)
+    skey = login_json.get("sessionkey")
+    skey_param = f"&sessionkey={skey}" if skey else ""
+
+    # 2. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
+    _, raw, _ = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
     parsed = json.loads(raw)
 
-    # Lista vagy szótár kibontása [0] indexeléssel
     obj = parsed.get("Object", {})
     if isinstance(obj, list):
-        obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
+        obj = obj if len(obj) > 0 and isinstance(obj, dict) else {}
     elif not isinstance(obj, dict):
         obj = {}
 
     cell_info = obj.get("CellIntfInfo", {})
     if isinstance(cell_info, list):
-        cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
+        cell_info = cell_info if len(cell_info) > 0 and isinstance(cell_info, dict) else {}
     elif not isinstance(cell_info, dict):
         cell_info = {}
 
-    # 3. Csak a kért 10 kulcs kinyerése
     data = {key: cell_info.get(key) for key, *_ in SENSORS}
 
-    # 4. Kijelentkezés
+    # 3. Kijelentkezés ugyanazzal a Cookie-val
     try:
-        req(f"{host}/cgi-bin/UserLogout", {})
+        logout_url = f"{host}/cgi-bin/UserLogout?sessionkey={skey}" if skey else f"{host}/cgi-bin/UserLogout"
+        req(logout_url, {}, cookie=session_cookie)
     except Exception:
         pass
 
