@@ -15,7 +15,9 @@ from homeassistant.const import (
     UnitOfTemperature,
     SIGNAL_STRENGTH_DECIBELS,
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
 )
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
@@ -25,18 +27,18 @@ from .const import DOMAIN, CONF_HOST, CONF_USERNAME, CONF_PASSWORD
 _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=60)
 
-# (JSON_kulcs, Megjelenített_név, Mértékegység, DeviceClass, StateClass, Ikon)
+# (JSON_kulcs, Név, Mértékegység, DeviceClass, StateClass, Ikon, Kategória)
 SENSORS = [
-    ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g"),
-    ("X_ZYXEL_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine"),
-    ("RSSI", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
-    ("X_ZYXEL_SINR", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None),
-    ("X_ZYXEL_SiteID", "Site ID", None, None, None, "mdi:transmission-tower"),
-    ("X_ZYXEL_CellID", "Cell ID", None, None, None, "mdi:access-point"),
-    ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius"),
-    ("X_ZYXEL_TEMPERATURE_CPU0", "CPU Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
-    ("X_ZYXEL_TEMPERATURE_SDX", "SDX Modem Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
-    ("X_ZYXEL_TEMPERATURE_AMBIENT", "Ambient Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None),
+    ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g", None),
+    ("X_ZYXEL_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine", None),
+    ("RSSI", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_SINR", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_TEMPERATURE_CPU0", "CPU Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_TEMPERATURE_SDX", "SDX Modem Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_TEMPERATURE_AMBIENT", "Ambient Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_SiteID", "Site ID", None, None, None, "mdi:transmission-tower", EntityCategory.DIAGNOSTIC),
+    ("X_ZYXEL_CellID", "Cell ID", None, None, None, "mdi:access-point", EntityCategory.DIAGNOSTIC),
+    ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius", EntityCategory.DIAGNOSTIC),
 ]
 
 def fetch_zyxel_data(host, username, password):
@@ -56,7 +58,6 @@ def fetch_zyxel_data(host, username, password):
         with opener.open(r, timeout=8) as resp:
             return resp.status, resp.read().decode("utf-8")
 
-    # 1. Bejelentkezés
     encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
     req(f"{host}/UserLogin", {
         "Input_Account": username,
@@ -65,27 +66,23 @@ def fetch_zyxel_data(host, username, password):
         "authMethod": "Local"
     })
 
-    # 2. Egyetlen status végpont lekérése
     _, raw = req(f"{host}/cgi-bin/DAL?oid=status")
     parsed = json.loads(raw)
 
-    # Object és CellIntfInfo kibontása (lista és dict formátumot is kezel)
     obj = parsed.get("Object", [])
     if isinstance(obj, list) and len(obj) > 0:
-        obj = obj[0]
+        obj = obj
     elif not isinstance(obj, dict):
         obj = {}
 
     cell_info = obj.get("CellIntfInfo", {})
     if isinstance(cell_info, list) and len(cell_info) > 0:
-        cell_info = cell_info[0]
+        cell_info = cell_info
     elif not isinstance(cell_info, dict):
         cell_info = {}
 
-    # 3. Csak a kért 10 kulcs kinyerése
     data = {key: cell_info.get(key) for key, *_ in SENSORS}
 
-    # 4. Tiszta kijelentkezés
     try:
         req(f"{host}/cgi-bin/UserLogout", {})
     except Exception:
@@ -111,26 +108,35 @@ async def async_setup_entry(hass, entry, async_add_entities):
     await coordinator.async_config_entry_first_refresh()
 
     entities = [
-        ZyxelLightSensor(coordinator, entry, key, name, unit, dev_class, state_class, icon)
-        for key, name, unit, dev_class, state_class, icon in SENSORS
+        ZyxelLightSensor(coordinator, entry, host, key, name, unit, dev_class, state_class, icon, category)
+        for key, name, unit, dev_class, state_class, icon, category in SENSORS
     ]
     async_add_entities(entities)
 
 class ZyxelLightSensor(CoordinatorEntity, SensorEntity):
-    def __init__(self, coordinator, entry, key, name, unit, dev_class, state_class, icon):
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, entry, host, key, name, unit, dev_class, state_class, icon, category):
         super().__init__(coordinator)
         self._key = key
-        self._attr_name = f"Zyxel {name}"
+        self._attr_name = name
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = dev_class
         self._attr_state_class = state_class
         self._attr_icon = icon
+        self._attr_entity_category = category
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="Zyxel NR7102",
+            manufacturer="Zyxel",
+            model="NR7102 5G Outdoor Router",
+            configuration_url=host,
+        )
 
     @property
     def native_value(self):
         if not self.coordinator.data:
             return None
         val = self.coordinator.data.get(self._key)
-        # Üres string esetén None-t adunk vissza, hogy ne okozzon hibát a numerikus szenzoroknál
         return None if val == "" else val
