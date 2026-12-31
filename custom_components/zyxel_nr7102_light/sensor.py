@@ -25,6 +25,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
+    UpdateFailed,
 )
 from .const import (
     DOMAIN,
@@ -36,7 +37,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(seconds=60)
+SCAN_INTERVAL = timedelta(seconds=120)
 
 SENSORS = [
     ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g", None),
@@ -55,14 +56,11 @@ def parse_iv(iv_str, fallback_iv):
     if not iv_str:
         return fallback_iv
     try:
-        # Ha 32 karakteres hex string
         if len(iv_str) == 32:
-            raw = bytes.fromhex(iv_str)
-            return raw[:16]
+            return bytes.fromhex(iv_str)[:16]
     except ValueError:
         pass
     raw = base64.b64decode(iv_str)
-    # Ha Base64 dekódolás után 32 bájt (pl. hex kódolva volt base64 előtt), visszakonvertáljuk vagy vágjuk
     if len(raw) == 32:
         try:
             return bytes.fromhex(raw.decode("ascii"))[:16]
@@ -95,7 +93,12 @@ def fetch_zyxel_data(host, username, password):
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
 
     def req(url, data=None, cookie=None):
-        headers = {"Connection": "close"}
+        headers = {
+            "Connection": "close",
+            "Referer": f"{host}/",
+            "Origin": host,
+            "X-Requested-With": "XMLHttpRequest",
+        }
         if data is not None:
             headers["Content-Type"] = "application/json"
         if cookie:
@@ -105,7 +108,7 @@ def fetch_zyxel_data(host, username, password):
         with opener.open(r, timeout=20) as resp:
             raw_cookies = resp.headers.get_all("Set-Cookie") or []
             extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
-            return resp.status, resp.read().decode("utf-8"), extracted_cookie
+            return resp.status, resp.read().decode("utf-8"), extracted_cookie or cookie
 
     session_cookie = None
     skey = None
@@ -130,7 +133,7 @@ def fetch_zyxel_data(host, username, password):
             "authMethod": "Local"
         }
 
-        # 2. Bejelentkezés (AES+RSA titkosítással, ha van kulcs)
+        # 2. Bejelentkezés
         aes_key = os.urandom(32)
         aes_iv = os.urandom(16)
 
@@ -151,17 +154,19 @@ def fetch_zyxel_data(host, username, password):
         _, login_raw, session_cookie = req(f"{host}/UserLogin", payload)
         login_json = json.loads(login_raw)
 
-        # Ha a válasz is titkosítva jött vissza, visszafejtjük
         if "content" in login_json and rsa_pem:
             resp_iv = parse_iv(login_json.get("iv"), aes_iv)
             decrypted_login = aes_decrypt(login_json["content"], aes_key, resp_iv)
             login_json = json.loads(decrypted_login)
 
+        if login_json.get("result") != "ZCFG_SUCCESS":
+            raise RuntimeError(f"Login elutasítva: {login_json}")
+
         skey = login_json.get("sessionkey")
         skey_param = f"&sessionkey={skey}" if skey else ""
 
-        # 3. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
-        _, raw, _ = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
+        # 3. Státusz lekérése
+        _, raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
         parsed = json.loads(raw)
 
         if "content" in parsed and rsa_pem:
@@ -183,11 +188,11 @@ def fetch_zyxel_data(host, username, password):
         return {key: cell_info.get(key) for key, *_ in SENSORS}
 
     finally:
-        # 4. Tiszta kijelentkezés hiba esetén is, hogy ne teljen be a session tábla
+        # 4. Kijelentkezés POST kéréssel a /UserLogout végpontra
         if session_cookie:
             try:
-                logout_url = f"{host}/cgi-bin/UserLogout?sessionkey={skey}" if skey else f"{host}/cgi-bin/UserLogout"
-                req(logout_url, {}, cookie=session_cookie)
+                logout_url = f"{host}/UserLogout?sessionkey={skey}" if skey else f"{host}/UserLogout"
+                req(logout_url, data={}, cookie=session_cookie)
             except Exception:
                 pass
 
@@ -204,8 +209,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         try:
             return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
         except Exception as err:
-            _LOGGER.warning("Zyxel lekérdezési hiba: %s", err)
-            return {}
+            raise UpdateFailed(f"Zyxel lekérdezési hiba: {err}") from err
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -214,7 +218,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         update_method=async_update_data,
         update_interval=timedelta(seconds=scan_interval),
     )
-    await coordinator.async_refresh()
+    await coordinator.async_config_entry_first_refresh()
 
     entities = [
         ZyxelLightSensor(coordinator, entry, host, key, name, unit, dev_class, state_class, icon, category)
