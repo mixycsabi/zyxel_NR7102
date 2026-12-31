@@ -40,18 +40,16 @@ _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=120)
 
 SENSORS = [
-    ("INTF_Current_Access_Technology", "Access Technology", None, None, None, "mdi:signal-5g", None),
-    ("INTF_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine", None),
-    ("INTF_RSSI", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
-    ("INTF_SINR", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
-    ("INTF_RSRP", "Cellular RSRP", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
-    ("INTF_RSRQ", "Cellular RSRQ", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
+    ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g", None),
+    ("X_ZYXEL_CA_COMBINATION", "CA Combination", None, None, None, "mdi:vector-combine", None),
+    ("RSSI", "Cellular RSSI", SIGNAL_STRENGTH_DECIBELS_MILLIWATT, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
+    ("X_ZYXEL_SINR", "Cellular SINR", SIGNAL_STRENGTH_DECIBELS, SensorDeviceClass.SIGNAL_STRENGTH, SensorStateClass.MEASUREMENT, None, None),
     ("X_ZYXEL_TEMPERATURE_CPU0", "CPU Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
     ("X_ZYXEL_TEMPERATURE_SDX", "SDX Modem Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
     ("X_ZYXEL_TEMPERATURE_AMBIENT", "Ambient Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT, None, None),
-    ("INTF_SiteID", "Site ID", None, None, None, "mdi:transmission-tower", EntityCategory.DIAGNOSTIC),
-    ("INTF_Cell_ID", "Cell ID", None, None, None, "mdi:access-point", EntityCategory.DIAGNOSTIC),
-    ("INTF_TAC", "TAC", None, None, None, "mdi:map-marker-radius", EntityCategory.DIAGNOSTIC),
+    ("X_ZYXEL_SiteID", "Site ID", None, None, None, "mdi:transmission-tower", EntityCategory.DIAGNOSTIC),
+    ("X_ZYXEL_CellID", "Cell ID", None, None, None, "mdi:access-point", EntityCategory.DIAGNOSTIC),
+    ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius", EntityCategory.DIAGNOSTIC),
 ]
 
 def parse_iv(iv_str, fallback_iv):
@@ -108,23 +106,13 @@ def fetch_zyxel_data(host, username, password):
         encoded = json.dumps(data).encode("utf-8") if data is not None else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
         try:
-            with opener.open(r, timeout=20) as resp:
+            with opener.open(r, timeout=25) as resp:
                 raw_cookies = resp.headers.get_all("Set-Cookie") or []
                 extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
                 return resp.status, resp.read().decode("utf-8"), extracted_cookie or cookie
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"HTTP {e.code} itt: {url} | Válasz: {body[:200]}") from e
-
-    def parse_dal_obj(raw_text, aes_key, aes_iv, rsa_pem):
-        parsed = json.loads(raw_text)
-        if "content" in parsed and rsa_pem:
-            resp_iv = parse_iv(parsed.get("iv"), aes_iv)
-            parsed = json.loads(aes_decrypt(parsed["content"], aes_key, resp_iv))
-        obj = parsed.get("Object", {})
-        if isinstance(obj, list):
-            return obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
-        return obj if isinstance(obj, dict) else {}
 
     session_cookie = None
     skey = None
@@ -179,17 +167,26 @@ def fetch_zyxel_data(host, username, password):
         skey = login_json.get("sessionkey") or login_json.get("SessionKey")
         skey_param = f"&sessionkey={skey}" if skey else ""
 
-        _, raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=cellwan_status{skey_param}", cookie=session_cookie)
-        merged_data = parse_dal_obj(raw, aes_key, aes_iv, rsa_pem)
+        _, raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
+        parsed = json.loads(raw)
 
-        try:
-            _, temp_raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=temp_info{skey_param}", cookie=session_cookie)
-            temp_obj = parse_dal_obj(temp_raw, aes_key, aes_iv, rsa_pem)
-            merged_data.update(temp_obj)
-        except Exception:
-            pass
+        if "content" in parsed and rsa_pem:
+            resp_iv = parse_iv(parsed.get("iv"), aes_iv)
+            parsed = json.loads(aes_decrypt(parsed["content"], aes_key, resp_iv))
 
-        return {key: merged_data.get(key) for key, *_ in SENSORS}
+        obj = parsed.get("Object", {})
+        if isinstance(obj, list):
+            obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
+        elif not isinstance(obj, dict):
+            obj = {}
+
+        cell_info = obj.get("CellIntfInfo", {})
+        if isinstance(cell_info, list):
+            cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
+        elif not isinstance(cell_info, dict):
+            cell_info = {}
+
+        return {key: cell_info.get(key) for key, *_ in SENSORS}
 
     finally:
         if session_cookie:
