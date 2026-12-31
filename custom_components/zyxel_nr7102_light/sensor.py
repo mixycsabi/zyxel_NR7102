@@ -183,13 +183,16 @@ def fetch_zyxel_data(host, username, password):
         elif not isinstance(obj, dict):
             obj = {}
 
-        cell_info = obj.get("CellIntfInfo", {})
+        cell_info = obj.get("CellIntfInfo", obj)
         if isinstance(cell_info, list):
             cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
         elif not isinstance(cell_info, dict):
             cell_info = {}
 
-        return {key: cell_info.get(key) for key, *_ in SENSORS}
+        result_data = {key: cell_info.get(key) for key, *_ in SENSORS}
+        if all(v is None for v in result_data.values()):
+            _LOGGER.warning("Üres szenzoradatok! Kapott kulcsok: %s", list(obj.keys()))
+        return result_data
 
     finally:
         # 4. Kijelentkezés
