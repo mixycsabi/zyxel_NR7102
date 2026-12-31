@@ -21,7 +21,7 @@ class ZyxelLightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
         schema = vol.Schema({
-            vol.Required(CONF_HOST, default="https://192.168.1.1"): str,
+            vol.Required(CONF_HOST, default="http://192.168.1.1"): str,
             vol.Required(CONF_USERNAME, default="admin"): str,
             vol.Required(CONF_PASSWORD): str,
             vol.Optional(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): vol.All(
