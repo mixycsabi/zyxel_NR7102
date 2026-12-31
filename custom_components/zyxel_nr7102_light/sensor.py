@@ -169,8 +169,8 @@ def fetch_zyxel_data(host, username, password):
         skey = login_json.get("sessionkey") or login_json.get("SessionKey")
         skey_param = f"&sessionkey={skey}" if skey else ""
 
-        # 3. Státusz lekérése
-        _, raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
+        # 3. Státusz lekérése (status helyett cellwan_status)
+        _, raw, session_cookie = req(f"{host}/cgi-bin/DAL?oid=cellwan_status{skey_param}", cookie=session_cookie)
         parsed = json.loads(raw)
 
         if "content" in parsed and rsa_pem:
