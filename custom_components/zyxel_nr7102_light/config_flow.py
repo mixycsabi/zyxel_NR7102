@@ -25,7 +25,7 @@ class ZyxelLightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_USERNAME, default="admin"): str,
             vol.Required(CONF_PASSWORD): str,
             vol.Optional(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): vol.All(
-                vol.Coerce(int), vol.Range(min=10, max=3600)
+                vol.Coerce(int), vol.Range(min=30, max=3600)
             ),
         })
         return self.async_show_form(step_id="user", data_schema=schema)
@@ -33,13 +33,10 @@ class ZyxelLightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        return ZyxelLightOptionsFlowHandler(config_entry)
+        return ZyxelLightOptionsFlowHandler()
 
 
 class ZyxelLightOptionsFlowHandler(config_entries.OptionsFlow):
-    def __init__(self, config_entry):
-        self.config_entry = config_entry
-
     async def async_step_init(self, user_input=None):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
@@ -51,7 +48,7 @@ class ZyxelLightOptionsFlowHandler(config_entries.OptionsFlow):
 
         schema = vol.Schema({
             vol.Optional(CONF_SCAN_INTERVAL, default=current_interval): vol.All(
-                vol.Coerce(int), vol.Range(min=10, max=3600)
+                vol.Coerce(int), vol.Range(min=30, max=3600)
             ),
         })
         return self.async_show_form(step_id="init", data_schema=schema)
