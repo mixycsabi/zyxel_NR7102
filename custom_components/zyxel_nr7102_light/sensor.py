@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import ssl
+import urllib.error
 import urllib.request
 from datetime import timedelta
 import logging
@@ -104,10 +105,14 @@ def fetch_zyxel_data(host, username, password):
             headers["Cookie"] = cookie
         encoded = json.dumps(data).encode("utf-8") if data is not None else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
-        with opener.open(r, timeout=20) as resp:
-            raw_cookies = resp.headers.get_all("Set-Cookie") or []
-            extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
-            return resp.status, resp.read().decode("utf-8"), extracted_cookie or cookie
+        try:
+            with opener.open(r, timeout=20) as resp:
+                raw_cookies = resp.headers.get_all("Set-Cookie") or []
+                extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
+                return resp.status, resp.read().decode("utf-8"), extracted_cookie or cookie
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {e.code} itt: {url} | Válasz: {body[:200]}") from e
 
     session_cookie = None
     skey = None
@@ -161,7 +166,7 @@ def fetch_zyxel_data(host, username, password):
         if login_json.get("result") != "ZCFG_SUCCESS":
             raise RuntimeError(f"Login elutasítva: {login_json}")
 
-        skey = login_json.get("sessionkey")
+        skey = login_json.get("sessionkey") or login_json.get("SessionKey")
         skey_param = f"&sessionkey={skey}" if skey else ""
 
         # 3. Státusz lekérése
@@ -187,7 +192,7 @@ def fetch_zyxel_data(host, username, password):
         return {key: cell_info.get(key) for key, *_ in SENSORS}
 
     finally:
-        # 4. Kijelentkezés POST kéréssel a /UserLogout végpontra
+        # 4. Kijelentkezés
         if session_cookie:
             try:
                 logout_url = f"{host}/UserLogout?sessionkey={skey}" if skey else f"{host}/UserLogout"
@@ -250,10 +255,3 @@ class ZyxelLightSensor(CoordinatorEntity, SensorEntity):
             model="NR7102 5G Outdoor Router",
             configuration_url=host,
         )
-
-    @property
-    def native_value(self):
-        if not self.coordinator.data:
-            return None
-        val = self.coordinator.data.get(self._key)
-        return None if val == "" else val
