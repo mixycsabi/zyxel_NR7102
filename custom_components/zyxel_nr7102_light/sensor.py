@@ -51,6 +51,25 @@ SENSORS = [
     ("X_ZYXEL_TAC", "TAC", None, None, None, "mdi:map-marker-radius", EntityCategory.DIAGNOSTIC),
 ]
 
+def parse_iv(iv_str, fallback_iv):
+    if not iv_str:
+        return fallback_iv
+    try:
+        # Ha 32 karakteres hex string
+        if len(iv_str) == 32:
+            raw = bytes.fromhex(iv_str)
+            return raw[:16]
+    except ValueError:
+        pass
+    raw = base64.b64decode(iv_str)
+    # Ha Base64 dekódolás után 32 bájt (pl. hex kódolva volt base64 előtt), visszakonvertáljuk vagy vágjuk
+    if len(raw) == 32:
+        try:
+            return bytes.fromhex(raw.decode("ascii"))[:16]
+        except Exception:
+            return raw[:16]
+    return raw[:16]
+
 def aes_encrypt(plaintext_bytes, key, iv):
     padder = sym_padding.PKCS7(128).padder()
     padded = padder.update(plaintext_bytes) + padder.finalize()
@@ -69,100 +88,108 @@ def fetch_zyxel_data(host, username, password):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+    except Exception:
+        pass
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
 
     def req(url, data=None, cookie=None):
-        headers = {}
+        headers = {"Connection": "close"}
         if data is not None:
             headers["Content-Type"] = "application/json"
         if cookie:
             headers["Cookie"] = cookie
         encoded = json.dumps(data).encode("utf-8") if data is not None else None
         r = urllib.request.Request(url, data=encoded, headers=headers)
-        with opener.open(r, timeout=8) as resp:
+        with opener.open(r, timeout=20) as resp:
             raw_cookies = resp.headers.get_all("Set-Cookie") or []
             extracted_cookie = "; ".join(c.split(";")[0] for c in raw_cookies)
             return resp.status, resp.read().decode("utf-8"), extracted_cookie
 
-    # 1. RSA publikus kulcs lekérése
-    rsa_pem = None
+    session_cookie = None
+    skey = None
+
     try:
-        _, rsa_raw, _ = req(f"{host}/getRSAPublickKey")
-        rsa_json = json.loads(rsa_raw)
-        pub_key_str = rsa_json.get("RSAPublicKey", "")
-        if pub_key_str and pub_key_str != "None":
-            rsa_pem = pub_key_str.encode("utf-8")
-    except Exception:
-        pass
+        # 1. RSA publikus kulcs lekérése
+        rsa_pem = None
+        try:
+            _, rsa_raw, _ = req(f"{host}/getRSAPublickKey")
+            rsa_json = json.loads(rsa_raw)
+            pub_key_str = rsa_json.get("RSAPublicKey", "")
+            if pub_key_str and pub_key_str != "None":
+                rsa_pem = pub_key_str.encode("utf-8")
+        except Exception:
+            pass
 
-    encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
-    login_obj = {
-        "Input_Account": username,
-        "Input_Passwd": encoded_pw,
-        "RememberPassword": 0,
-        "authMethod": "Local"
-    }
-
-    # 2. Bejelentkezés (AES+RSA titkosítással, ha van kulcs)
-    aes_key = os.urandom(32)
-    aes_iv = os.urandom(16)
-
-    if rsa_pem:
-        public_key = serialization.load_pem_public_key(rsa_pem)
-        encrypted_content = aes_encrypt(json.dumps(login_obj).encode("utf-8"), aes_key, aes_iv)
-        encrypted_key = base64.b64encode(
-            public_key.encrypt(base64.b64encode(aes_key), asym_padding.PKCS1v15())
-        ).decode("utf-8")
-        payload = {
-            "content": encrypted_content,
-            "key": encrypted_key,
-            "iv": base64.b64encode(aes_iv).decode("utf-8")
+        encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
+        login_obj = {
+            "Input_Account": username,
+            "Input_Passwd": encoded_pw,
+            "RememberPassword": 0,
+            "authMethod": "Local"
         }
-    else:
-        payload = login_obj
 
-    _, login_raw, session_cookie = req(f"{host}/UserLogin", payload)
-    login_json = json.loads(login_raw)
+        # 2. Bejelentkezés (AES+RSA titkosítással, ha van kulcs)
+        aes_key = os.urandom(32)
+        aes_iv = os.urandom(16)
 
-    # Ha a válasz is titkosítva jött vissza, visszafejtjük
-    if "content" in login_json and rsa_pem:
-        resp_iv = base64.b64decode(login_json["iv"]) if "iv" in login_json else aes_iv
-        decrypted_login = aes_decrypt(login_json["content"], aes_key, resp_iv)
-        login_json = json.loads(decrypted_login)
+        if rsa_pem:
+            public_key = serialization.load_pem_public_key(rsa_pem)
+            encrypted_content = aes_encrypt(json.dumps(login_obj).encode("utf-8"), aes_key, aes_iv)
+            encrypted_key = base64.b64encode(
+                public_key.encrypt(base64.b64encode(aes_key), asym_padding.PKCS1v15())
+            ).decode("utf-8")
+            payload = {
+                "content": encrypted_content,
+                "key": encrypted_key,
+                "iv": base64.b64encode(aes_iv).decode("utf-8")
+            }
+        else:
+            payload = login_obj
 
-    skey = login_json.get("sessionkey")
-    skey_param = f"&sessionkey={skey}" if skey else ""
+        _, login_raw, session_cookie = req(f"{host}/UserLogin", payload)
+        login_json = json.loads(login_raw)
 
-    # 3. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
-    _, raw, _ = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
-    parsed = json.loads(raw)
+        # Ha a válasz is titkosítva jött vissza, visszafejtjük
+        if "content" in login_json and rsa_pem:
+            resp_iv = parse_iv(login_json.get("iv"), aes_iv)
+            decrypted_login = aes_decrypt(login_json["content"], aes_key, resp_iv)
+            login_json = json.loads(decrypted_login)
 
-    if "content" in parsed and rsa_pem:
-        resp_iv = base64.b64decode(parsed["iv"]) if "iv" in parsed else aes_iv
-        parsed = json.loads(aes_decrypt(parsed["content"], aes_key, resp_iv))
+        skey = login_json.get("sessionkey")
+        skey_param = f"&sessionkey={skey}" if skey else ""
 
-    obj = parsed.get("Object", {})
-    if isinstance(obj, list):
-        obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
-    elif not isinstance(obj, dict):
-        obj = {}
+        # 3. Státusz lekérése az elmentett Cookie-val és sessionkey-vel
+        _, raw, _ = req(f"{host}/cgi-bin/DAL?oid=status{skey_param}", cookie=session_cookie)
+        parsed = json.loads(raw)
 
-    cell_info = obj.get("CellIntfInfo", {})
-    if isinstance(cell_info, list):
-        cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
-    elif not isinstance(cell_info, dict):
-        cell_info = {}
+        if "content" in parsed and rsa_pem:
+            resp_iv = parse_iv(parsed.get("iv"), aes_iv)
+            parsed = json.loads(aes_decrypt(parsed["content"], aes_key, resp_iv))
 
-    data = {key: cell_info.get(key) for key, *_ in SENSORS}
+        obj = parsed.get("Object", {})
+        if isinstance(obj, list):
+            obj = obj[0] if len(obj) > 0 and isinstance(obj[0], dict) else {}
+        elif not isinstance(obj, dict):
+            obj = {}
 
-    # 4. Tiszta kijelentkezés
-    try:
-        logout_url = f"{host}/cgi-bin/UserLogout?sessionkey={skey}" if skey else f"{host}/cgi-bin/UserLogout"
-        req(logout_url, {}, cookie=session_cookie)
-    except Exception:
-        pass
+        cell_info = obj.get("CellIntfInfo", {})
+        if isinstance(cell_info, list):
+            cell_info = cell_info[0] if len(cell_info) > 0 and isinstance(cell_info[0], dict) else {}
+        elif not isinstance(cell_info, dict):
+            cell_info = {}
 
-    return data
+        return {key: cell_info.get(key) for key, *_ in SENSORS}
+
+    finally:
+        # 4. Tiszta kijelentkezés hiba esetén is, hogy ne teljen be a session tábla
+        if session_cookie:
+            try:
+                logout_url = f"{host}/cgi-bin/UserLogout?sessionkey={skey}" if skey else f"{host}/cgi-bin/UserLogout"
+                req(logout_url, {}, cookie=session_cookie)
+            except Exception:
+                pass
 
 async def async_setup_entry(hass, entry, async_add_entities):
     host = entry.data[CONF_HOST].rstrip("/")
