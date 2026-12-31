@@ -25,7 +25,6 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
-    UpdateFailed,
 )
 from .const import (
     DOMAIN,
@@ -205,11 +204,16 @@ async def async_setup_entry(hass, entry, async_add_entities):
         entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
     )
 
+    coordinator = None
+
     async def async_update_data():
         try:
             return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
         except Exception as err:
-            raise UpdateFailed(f"Zyxel lekérdezési hiba: {err}") from err
+            _LOGGER.warning("Zyxel lekérdezési hiba: %s", err)
+            if coordinator and coordinator.data:
+                return coordinator.data
+            return {}
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -218,7 +222,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         update_method=async_update_data,
         update_interval=timedelta(seconds=scan_interval),
     )
-    await coordinator.async_config_entry_first_refresh()
+    await coordinator.async_refresh()
 
     entities = [
         ZyxelLightSensor(coordinator, entry, host, key, name, unit, dev_class, state_class, icon, category)
