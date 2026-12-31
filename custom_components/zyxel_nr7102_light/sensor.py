@@ -26,6 +26,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
+    UpdateFailed,
 )
 from .const import (
     DOMAIN,
@@ -37,7 +38,6 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(seconds=120)
 
 SENSORS = [
     ("CurrentAccessTechnology", "Access Technology", None, None, None, "mdi:signal-5g", None),
@@ -125,8 +125,8 @@ def fetch_zyxel_data(host, username, password):
             pub_key_str = rsa_json.get("RSAPublicKey", "")
             if pub_key_str and pub_key_str != "None":
                 rsa_pem = pub_key_str.encode("utf-8")
-        except Exception:
-            pass
+        except Exception as err:
+            _LOGGER.debug("RSA kulcs nem kérhető le, titkosítás nélkül próbálom: %s", err)
 
         encoded_pw = base64.b64encode(password.encode("utf-8")).decode("utf-8")
         login_obj = {
@@ -186,15 +186,23 @@ def fetch_zyxel_data(host, username, password):
         elif not isinstance(cell_info, dict):
             cell_info = {}
 
-        return {key: cell_info.get(key) for key, *_ in SENSORS}
+        data = {key: cell_info.get(key) for key, *_ in SENSORS}
+        if all(value in (None, "") for value in data.values()):
+            raise RuntimeError(
+                f"Nincs cellaadat a válaszban. Object kulcsok: {list(obj)}, "
+                f"CellIntfInfo kulcsok: {list(cell_info)}"
+            )
+        return data
 
     finally:
         if session_cookie:
             try:
-                logout_url = f"{host}/UserLogout?sessionkey={skey}" if skey else f"{host}/UserLogout"
+                logout_url = f"{host}/cgi-bin/UserLogout"
+                if skey:
+                    logout_url += f"?sessionkey={skey}"
                 req(logout_url, data={}, cookie=session_cookie)
-            except Exception:
-                pass
+            except Exception as err:
+                _LOGGER.warning("Zyxel kijelentkezési hiba: %s", err)
 
 async def async_setup_entry(hass, entry, async_add_entities):
     host = entry.data[CONF_HOST].rstrip("/")
@@ -205,16 +213,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
     )
 
-    coordinator = None
-
     async def async_update_data():
         try:
-            return await hass.async_add_executor_job(fetch_zyxel_data, host, username, password)
+            return await hass.async_add_executor_job(
+                fetch_zyxel_data, host, username, password
+            )
         except Exception as err:
-            _LOGGER.warning("Zyxel lekérdezési hiba: %s", err)
-            if coordinator and coordinator.data:
-                return coordinator.data
-            return {}
+            raise UpdateFailed(f"Zyxel lekérdezési hiba: {err}") from err
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -257,4 +262,12 @@ class ZyxelLightSensor(CoordinatorEntity, SensorEntity):
         if not self.coordinator.data:
             return None
         val = self.coordinator.data.get(self._key)
-        return None if val == "" else val
+        if val in (None, "", "N/A"):
+            return None
+        # Mértékegységes szenzor csak számot kaphat
+        if self._attr_native_unit_of_measurement:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+        return val
